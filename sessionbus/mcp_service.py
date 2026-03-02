@@ -168,6 +168,12 @@ def respond_to_request(
 
 
 @mcp.tool()
+def dismiss_request(request_id: str) -> dict[str, Any]:
+    """Dismiss a pending request (e.g. when the user answered through another channel)."""
+    return _request("POST", f"/api/requests/{request_id}/dismiss")
+
+
+@mcp.tool()
 def poll_inbox(session_id: str, timeout: int = 30) -> dict[str, Any]:
     """Long-poll session inbox and return unacked messages."""
     return _request("GET", f"/api/sessions/{session_id}/inbox", params={"timeout": timeout})

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
+import tempfile
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from sessionbus.api import create_app
+from sessionbus.services import notifications as notifications_service
+from sessionbus.services import sessions as sessions_service
 
 
 @pytest.fixture
@@ -165,6 +169,39 @@ def test_dismiss_request_flow(client: TestClient) -> None:
     assert first_request_view.json()["status"] == "DISMISSED"
 
 
+def test_history_partial_lists_answered_and_dismissed_requests(client: TestClient) -> None:
+    register = client.post("/api/sessions/register", json={"display_name": "Agent History"})
+    session_id = register.json()["session_id"]
+
+    answered_request = client.post(
+        f"/api/sessions/{session_id}/requests",
+        json={"title": "Answered prompt", "question": "Question that was answered"},
+    ).json()["request_id"]
+    dismissed_request = client.post(
+        f"/api/sessions/{session_id}/requests",
+        json={"title": "Dismissed prompt", "question": "Question that was dismissed"},
+    ).json()["request_id"]
+
+    respond = client.post(
+        f"/api/requests/{answered_request}/respond",
+        json={"response_text": "Answer text", "responder": "human"},
+    )
+    assert respond.status_code == 200
+
+    dismiss = client.post(f"/api/requests/{dismissed_request}/dismiss")
+    assert dismiss.status_code == 200
+
+    history_partial = client.get("/partials/history")
+    assert history_partial.status_code == 200
+    body = history_partial.text
+    assert "Recent Requests" in body
+    assert f"/requests/{answered_request}" in body
+    assert f"/requests/{dismissed_request}" in body
+    assert "ANSWERED" in body
+    assert "DISMISSED" in body
+    assert "Answer text" in body
+
+
 def test_requests_partial_preserves_multiline_format_and_context(client: TestClient) -> None:
     register = client.post("/api/sessions/register", json={"display_name": "Agent Gamma"})
     session_id = register.json()["session_id"]
@@ -188,3 +225,123 @@ def test_requests_partial_preserves_multiline_format_and_context(client: TestCli
     assert "request-context" in body
     assert "Context" in body
     assert "inline-dismiss-button" in body
+    assert "quick-response-button" in body
+    assert 'data-quick-response="Yes"' in body
+    assert 'data-quick-response="Yes, always for similar requests."' in body
+    assert 'data-quick-response="No"' in body
+    assert "data-open-notification-settings" in body
+    assert "data-test-notification" in body
+
+
+def test_test_notification_endpoint(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(notifications_service, "send_test_notification", lambda: (True, "sent"))
+
+    response = client.post("/api/system/test-notification")
+    assert response.status_code == 200
+    assert response.json() == {"sent": True, "detail": "sent"}
+
+
+def test_set_state_working_clears_pending_requests(client: TestClient) -> None:
+    register = client.post("/api/sessions/register", json={"display_name": "State Sync"})
+    session_id = register.json()["session_id"]
+
+    create_request = client.post(
+        f"/api/sessions/{session_id}/requests",
+        json={"title": "Pending prompt", "question": "Will be cleared by state update"},
+    )
+    request_id = create_request.json()["request_id"]
+
+    state_update = client.post(
+        f"/api/sessions/{session_id}/state",
+        json={"state": "WORKING"},
+    )
+    assert state_update.status_code == 200
+    assert state_update.json()["state"] == "WORKING"
+    assert state_update.json()["pending_request_count"] == 0
+
+    request_view = client.get(f"/api/requests/{request_id}")
+    assert request_view.status_code == 200
+    assert request_view.json()["status"] == "DISMISSED"
+
+
+def test_offline_waiting_sessions_are_reconciled(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    register = client.post("/api/sessions/register", json={"display_name": "Offline Sync"})
+    session_id = register.json()["session_id"]
+
+    create_request = client.post(
+        f"/api/sessions/{session_id}/requests",
+        json={"title": "Stale pending", "question": "Should auto-dismiss when session goes offline"},
+    )
+    request_id = create_request.json()["request_id"]
+
+    monkeypatch.setattr(sessions_service, "OFFLINE_TIMEOUT_SECONDS", 0)
+
+    sessions = client.get("/api/sessions")
+    assert sessions.status_code == 200
+
+    request_view = client.get(f"/api/requests/{request_id}")
+    assert request_view.status_code == 200
+    assert request_view.json()["status"] == "DISMISSED"
+
+
+def test_legacy_status_constraint_is_migrated_for_dismiss(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTFLOW_DESKTOP_NOTIFICATIONS", "0")
+    db_root = Path(tempfile.mkdtemp())
+    db_path = db_root / "legacy-status.db"
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id VARCHAR(64) UNIQUE,
+          display_name VARCHAR(255) NOT NULL,
+          tenant_id VARCHAR(255),
+          state VARCHAR(18) NOT NULL,
+          metadata_json JSON,
+          created_at DATETIME NOT NULL,
+          updated_at DATETIME NOT NULL,
+          last_seen_at DATETIME NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE input_requests (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id VARCHAR(64) UNIQUE,
+          session_id VARCHAR(64),
+          title VARCHAR(255) NOT NULL,
+          question TEXT NOT NULL,
+          context_json JSON,
+          priority VARCHAR(6) NOT NULL,
+          tags_json JSON,
+          status VARCHAR(8) NOT NULL CHECK (status IN ('PENDING', 'ANSWERED')),
+          response_text TEXT,
+          responder VARCHAR(255),
+          created_at DATETIME NOT NULL,
+          answered_at DATETIME,
+          FOREIGN KEY(session_id) REFERENCES sessions (session_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO sessions (session_id, display_name, state, created_at, updated_at, last_seen_at)
+        VALUES ('legacy-session', 'Legacy Agent', 'WAITING_FOR_INPUT', datetime('now'), datetime('now'), datetime('now'))
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO input_requests (request_id, session_id, title, question, priority, status, created_at)
+        VALUES ('legacy-request', 'legacy-session', 'Legacy prompt', 'Still pending', 'NORMAL', 'PENDING', datetime('now'))
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    app = create_app(database_url=f"sqlite+aiosqlite:///{db_path}")
+    with TestClient(app) as client:
+        dismiss = client.post("/api/requests/legacy-request/dismiss")
+        assert dismiss.status_code == 200
+        assert dismiss.json()["status"] == "DISMISSED"

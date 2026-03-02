@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from sessionbus.dock_badge import DockBadgeUpdater
 from sessionbus.hub import ensure_hub_running
 
 RUNTIME_DIR = Path.home() / ".agentflow"
@@ -63,8 +64,9 @@ def _cleanup_mcp() -> None:
 
 
 def run() -> None:
-    runtime = ensure_hub_running(autostart=True)
+    runtime = ensure_hub_running(autostart=True, allow_legacy_runtime=False)
     base_url = str(runtime["base_url"])
+    dock_badge = DockBadgeUpdater(base_url)
 
     mcp_info = _start_mcp_background()
     _ = mcp_info
@@ -84,8 +86,9 @@ def run() -> None:
             height=820,
             text_select=True,
         )
-        webview.start()
+        webview.start(dock_badge.start, webview)
     finally:
+        dock_badge.stop()
         _cleanup_mcp()
 
 

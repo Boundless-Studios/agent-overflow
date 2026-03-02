@@ -49,6 +49,12 @@
           <button type="button" class="notifications-enable" data-enable-notifications hidden>
             Enable Desktop Notifications
           </button>
+          <button type="button" class="button-secondary notifications-settings" data-open-notification-settings>
+            Open Notification Settings
+          </button>
+          <button type="button" class="button-secondary notifications-test" data-test-notification>
+            Send Test Alert
+          </button>
           <span class="notifications-state" data-notification-state></span>
         </div>
       </div>
@@ -65,6 +71,11 @@
                     <span><code>{{ request_obj.session_id }}</code></span>
                   </span>
                   <div class="question">{{ request_obj.question }}</div>
+                  <div class="quick-response-actions" aria-label="Quick replies">
+                    <button type="button" class="button-secondary quick-response-button" data-quick-response="Yes">Yes</button>
+                    <button type="button" class="button-secondary quick-response-button" data-quick-response="Yes, always for similar requests.">Yes always</button>
+                    <button type="button" class="button-secondary quick-response-button" data-quick-response="No">No</button>
+                  </div>
                 </summary>
                 {% if request_obj.context_json is not none %}
                   <div class="request-context">
@@ -89,6 +100,34 @@
         </ul>
       {% else %}
         <p class="empty">No pending requests.</p>
+      {% endif %}
+    </section>
+
+    <section class="card" id="history-section" data-refresh-url="/partials/history">
+      <div class="card-header">
+        <h2>Recent Requests</h2>
+      </div>
+
+      {% if recent_requests %}
+        <ul class="history-list">
+          {% for request_obj in recent_requests %}
+            <li>
+              <a href="/requests/{{ request_obj.request_id }}">
+                <span class="title">{{ request_obj.title }}</span>
+                <span class="meta">
+                  <span class="state state-{{ request_obj.status.value|lower }}">{{ request_obj.status.value }}</span>
+                  <span><code>{{ request_obj.session_id }}</code></span>
+                </span>
+                <div class="question">{{ request_obj.question }}</div>
+                {% if request_obj.status.value == 'ANSWERED' and request_obj.response_text %}
+                  <div class="history-answer"><strong>{{ request_obj.responder or "human" }}:</strong> {{ request_obj.response_text }}</div>
+                {% endif %}
+              </a>
+            </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="empty">No answered or dismissed requests yet.</p>
       {% endif %}
     </section>
   </div>

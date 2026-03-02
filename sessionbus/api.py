@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
@@ -15,12 +17,28 @@ from sessionbus import schemas
 from sessionbus.db import configure_database, create_tables, get_session
 from sessionbus.models import InboxMessage, InputRequest, RequestStatus
 from sessionbus.services import inbox as inbox_service
+from sessionbus.services import notifications as notifications_service
 from sessionbus.services import requests as requests_service
 from sessionbus.services import sessions as sessions_service
 from sessionbus.services.events import event_bus
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+def _compute_asset_version() -> str:
+    static_dir = BASE_DIR / "static"
+    candidates = [static_dir / "app.js", static_dir / "app.css"]
+    mtimes: list[int] = []
+    for candidate in candidates:
+        try:
+            mtimes.append(int(candidate.stat().st_mtime))
+        except OSError:
+            continue
+    return str(max(mtimes)) if mtimes else "1"
+
+
+TEMPLATES.env.globals["asset_version"] = _compute_asset_version()
 SESSIONS_PARTIAL_TEMPLATE = TEMPLATES.env.from_string(
     """
 <div class="card-header">
@@ -69,6 +87,12 @@ REQUESTS_PARTIAL_TEMPLATE = TEMPLATES.env.from_string(
     <button type="button" class="notifications-enable" data-enable-notifications hidden>
       Enable Desktop Notifications
     </button>
+    <button type="button" class="button-secondary notifications-settings" data-open-notification-settings>
+      Open Notification Settings
+    </button>
+    <button type="button" class="button-secondary notifications-test" data-test-notification>
+      Send Test Alert
+    </button>
     <span class="notifications-state" data-notification-state></span>
   </div>
 </div>
@@ -84,6 +108,11 @@ REQUESTS_PARTIAL_TEMPLATE = TEMPLATES.env.from_string(
               <span><code>{{ request_obj.session_id }}</code></span>
             </span>
             <div class="question">{{ request_obj.question }}</div>
+            <div class="quick-response-actions" aria-label="Quick replies">
+              <button type="button" class="button-secondary quick-response-button" data-quick-response="Yes">Yes</button>
+              <button type="button" class="button-secondary quick-response-button" data-quick-response="Yes, always for similar requests.">Yes always</button>
+              <button type="button" class="button-secondary quick-response-button" data-quick-response="No">No</button>
+            </div>
           </summary>
           {% if request_obj.context_json is not none %}
             <div class="request-context">
@@ -111,6 +140,35 @@ REQUESTS_PARTIAL_TEMPLATE = TEMPLATES.env.from_string(
 {% endif %}
 """
 )
+HISTORY_PARTIAL_TEMPLATE = TEMPLATES.env.from_string(
+    """
+<div class="card-header">
+  <h2>Recent Requests</h2>
+</div>
+{% if recent_requests %}
+  <ul class="history-list">
+    {% for request_obj in recent_requests %}
+      <li>
+        <a href="/requests/{{ request_obj.request_id }}">
+          <span class="title">{{ request_obj.title }}</span>
+          <span class="meta">
+            <span class="state state-{{ request_obj.status.value|lower }}">{{ request_obj.status.value }}</span>
+            <span><code>{{ request_obj.session_id }}</code></span>
+          </span>
+          <div class="question">{{ request_obj.question }}</div>
+          {% if request_obj.status.value == 'ANSWERED' and request_obj.response_text %}
+            <div class="history-answer"><strong>{{ request_obj.responder or "human" }}:</strong> {{ request_obj.response_text }}</div>
+          {% endif %}
+        </a>
+      </li>
+    {% endfor %}
+  </ul>
+{% else %}
+  <p class="empty">No answered or dismissed requests yet.</p>
+{% endif %}
+"""
+)
+RECENT_REQUESTS_LIMIT = 40
 
 
 def _request_to_view(request_obj: InputRequest) -> schemas.InputRequestView:
@@ -148,6 +206,40 @@ def _render_sessions_partial(sessions: list[schemas.SessionSummary]) -> str:
 
 def _render_requests_partial(pending_requests: list[schemas.InputRequestView]) -> str:
     return REQUESTS_PARTIAL_TEMPLATE.render(pending_requests=pending_requests)
+
+
+def _render_history_partial(recent_requests: list[schemas.InputRequestView]) -> str:
+    return HISTORY_PARTIAL_TEMPLATE.render(recent_requests=recent_requests)
+
+
+async def _list_recent_non_pending_requests(db: AsyncSession) -> list[schemas.InputRequestView]:
+    request_items = await requests_service.list_requests(db, status=None)
+    recent = [item for item in request_items if item.status != RequestStatus.PENDING]
+    return [_request_to_view(item) for item in recent[:RECENT_REQUESTS_LIMIT]]
+
+
+def _open_notification_settings() -> tuple[bool, str]:
+    if sys.platform != "darwin":
+        return False, "unsupported_os"
+
+    candidates = [
+        "x-apple.systempreferences:com.apple.preference.notifications",
+        "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+    ]
+    for target in candidates:
+        try:
+            result = subprocess.run(
+                ["open", target],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                return True, target
+        except Exception:
+            continue
+
+    return False, "open_failed"
 
 
 async def _get_session_summary_or_404(db: AsyncSession, session_id: str) -> schemas.SessionSummary:
@@ -292,6 +384,16 @@ def create_app(database_url: str | None = None) -> FastAPI:
             status=request_obj.status,
         )
 
+    @api_router.post("/system/open-notification-settings")
+    async def open_notification_settings() -> dict[str, str | bool]:
+        opened, detail = _open_notification_settings()
+        return {"opened": opened, "detail": detail}
+
+    @api_router.post("/system/test-notification")
+    async def test_notification() -> dict[str, str | bool]:
+        sent, detail = notifications_service.send_test_notification()
+        return {"sent": sent, "detail": detail}
+
     @api_router.get("/sessions/{session_id}/inbox", response_model=schemas.InboxPollResponse)
     async def poll_inbox(
         session_id: str,
@@ -343,12 +445,14 @@ def create_app(database_url: str | None = None) -> FastAPI:
     async def home_page(request: Request, db: AsyncSession = Depends(get_session)) -> HTMLResponse:
         sessions = await sessions_service.list_sessions(db)
         pending_requests = await requests_service.list_requests(db, status=RequestStatus.PENDING)
+        recent_requests = await _list_recent_non_pending_requests(db)
         return TEMPLATES.TemplateResponse(
             "index.html",
             {
                 "request": request,
                 "sessions": sessions,
                 "pending_requests": [_request_to_view(item) for item in pending_requests],
+                "recent_requests": recent_requests,
             },
         )
 
@@ -362,6 +466,11 @@ def create_app(database_url: str | None = None) -> FastAPI:
         pending_requests = await requests_service.list_requests(db, status=RequestStatus.PENDING)
         request_views = [_request_to_view(item) for item in pending_requests]
         return HTMLResponse(_render_requests_partial(request_views))
+
+    @ui_router.get("/partials/history", response_class=HTMLResponse)
+    async def history_partial(db: AsyncSession = Depends(get_session)) -> HTMLResponse:
+        recent_requests = await _list_recent_non_pending_requests(db)
+        return HTMLResponse(_render_history_partial(recent_requests))
 
     @ui_router.get("/requests/{request_id}", response_class=HTMLResponse)
     async def request_detail(

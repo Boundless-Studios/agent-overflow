@@ -53,8 +53,12 @@ def write_runtime_info(port: int) -> dict[str, Any]:
     return payload
 
 
-def read_runtime_info() -> dict[str, Any] | None:
-    for runtime_file in (RUNTIME_FILE, LEGACY_RUNTIME_FILE):
+def read_runtime_info(*, include_legacy: bool = True) -> dict[str, Any] | None:
+    runtime_files = [RUNTIME_FILE]
+    if include_legacy:
+        runtime_files.append(LEGACY_RUNTIME_FILE)
+
+    for runtime_file in runtime_files:
         if not runtime_file.exists():
             continue
 
@@ -105,8 +109,8 @@ def start_hub_in_background(*, port: int | None = None, timeout_seconds: float =
     return runtime
 
 
-def ensure_hub_running(*, autostart: bool = True) -> dict[str, Any]:
-    runtime = read_runtime_info()
+def ensure_hub_running(*, autostart: bool = True, allow_legacy_runtime: bool = True) -> dict[str, Any]:
+    runtime = read_runtime_info(include_legacy=allow_legacy_runtime)
     if runtime:
         base_url = str(runtime["base_url"])
         if is_hub_reachable(base_url):

@@ -7,6 +7,20 @@
     return typeof window.Notification !== "undefined";
   }
 
+  function getNotificationStateElement() {
+    const state = document.querySelector("[data-notification-state]");
+    return state instanceof HTMLElement ? state : null;
+  }
+
+  function setNotificationState(message, isError) {
+    const state = getNotificationStateElement();
+    if (!(state instanceof HTMLElement)) {
+      return;
+    }
+    state.classList.toggle("error", Boolean(isError));
+    state.textContent = message;
+  }
+
   function syncNotificationControls() {
     const enableButton = document.querySelector("[data-enable-notifications]");
     const state = document.querySelector("[data-notification-state]");
@@ -50,6 +64,66 @@
       // Keep UI state unchanged if permission flow fails.
     }
     syncNotificationControls();
+  }
+
+  async function openNotificationSettings() {
+    setNotificationState("Opening notification settings...", false);
+    try {
+      const response = await fetch("/api/system/open-notification-settings", {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        throw new Error(`Open settings failed (${response.status})`);
+      }
+      const payload = await response.json();
+      if (payload.opened) {
+        setNotificationState(
+          "Notification settings opened. Enable alerts for Terminal/iTerm/Python, then click Send Test Alert.",
+          false
+        );
+        return;
+      }
+      if (payload.detail === "unsupported_os") {
+        setNotificationState("Automatic settings launch is available on macOS only.", true);
+        return;
+      }
+      setNotificationState("Could not open notification settings automatically.", true);
+    } catch (_err) {
+      setNotificationState("Could not open notification settings automatically.", true);
+    }
+  }
+
+  async function sendTestNotification() {
+    setNotificationState("Sending native desktop test alert...", false);
+    try {
+      const response = await fetch("/api/system/test-notification", {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        throw new Error(`Test notification failed (${response.status})`);
+      }
+
+      const payload = await response.json();
+      if (payload.sent) {
+        setNotificationState("Test alert sent. If nothing appeared, allow notifications in macOS settings.", false);
+        return;
+      }
+      if (payload.detail === "disabled") {
+        setNotificationState(
+          "Desktop notifications are disabled by AGENTFLOW_DESKTOP_NOTIFICATIONS.",
+          true
+        );
+        return;
+      }
+      setNotificationState(
+        "Test alert could not be delivered. Enable notifications for Terminal/iTerm/Python and retry.",
+        true
+      );
+    } catch (_err) {
+      setNotificationState("Test alert failed to send. Please retry.", true);
+    }
   }
 
   function collectPendingRequests() {
@@ -160,33 +234,39 @@
     return true;
   }
 
-  async function submitInlineResponse(form) {
+  async function submitInlineResponse(form, options) {
     const requestId = form.dataset.requestId;
     if (!requestId) {
       return;
     }
+    const opts = options || {};
 
     const responseInput = form.querySelector("textarea[name='response_text']");
     const responderInput = form.querySelector("input[name='responder']");
     const statusEl = form.querySelector(".inline-response-status");
-    const submitButton = form.querySelector("button[type='submit']");
     if (!(responseInput instanceof HTMLTextAreaElement)) {
       return;
     }
 
-    const responseText = responseInput.value.trim();
+    const responseText =
+      typeof opts.responseText === "string" ? opts.responseText.trim() : responseInput.value.trim();
     if (!responseText) {
+      if (statusEl instanceof HTMLElement) {
+        statusEl.classList.add("error");
+        statusEl.textContent = "Enter a response or use a quick reply.";
+      }
       responseInput.focus();
       return;
     }
 
     const responder = responderInput instanceof HTMLInputElement ? responderInput.value || "human" : "human";
+    const actionButtons = Array.from(form.querySelectorAll("button"));
     if (statusEl instanceof HTMLElement) {
       statusEl.classList.remove("error");
-      statusEl.textContent = "Sending response...";
+      statusEl.textContent = typeof opts.responseText === "string" ? "Sending quick response..." : "Sending response...";
     }
-    if (submitButton instanceof HTMLButtonElement) {
-      submitButton.disabled = true;
+    for (const button of actionButtons) {
+      button.disabled = true;
     }
 
     try {
@@ -203,7 +283,14 @@
       });
 
       if (!response.ok) {
-        throw new Error(`Failed with status ${response.status}`);
+        let detail = "";
+        try {
+          detail = (await response.text()).trim();
+        } catch (_err) {
+          detail = "";
+        }
+        const reason = detail ? `: ${detail}` : "";
+        throw new Error(`Send failed (${response.status})${reason}`);
       }
 
       if (statusEl instanceof HTMLElement) {
@@ -215,14 +302,14 @@
         details.open = false;
       }
       await refreshSections();
-    } catch (_err) {
+    } catch (err) {
       if (statusEl instanceof HTMLElement) {
         statusEl.classList.add("error");
-        statusEl.textContent = "Failed to send. Please retry.";
+        statusEl.textContent = err instanceof Error ? err.message : "Failed to send. Please retry.";
       }
     } finally {
-      if (submitButton instanceof HTMLButtonElement) {
-        submitButton.disabled = false;
+      for (const button of actionButtons) {
+        button.disabled = false;
       }
     }
   }
@@ -243,7 +330,14 @@
         cache: "no-store",
       });
       if (!response.ok) {
-        throw new Error(`Failed with status ${response.status}`);
+        let detail = "";
+        try {
+          detail = (await response.text()).trim();
+        } catch (_err) {
+          detail = "";
+        }
+        const reason = detail ? `: ${detail}` : "";
+        throw new Error(`Dismiss failed (${response.status})${reason}`);
       }
 
       const payload = await response.json();
@@ -251,10 +345,10 @@
         statusEl.textContent = payload.status === "DISMISSED" ? "Dismissed." : "Already handled.";
       }
       await refreshSections();
-    } catch (_err) {
+    } catch (err) {
       if (statusEl instanceof HTMLElement) {
         statusEl.classList.add("error");
-        statusEl.textContent = "Failed to dismiss. Please retry.";
+        statusEl.textContent = err instanceof Error ? err.message : "Failed to dismiss. Please retry.";
       }
     }
   }
@@ -279,6 +373,19 @@
         return;
       }
 
+      const quickButton = target.closest(".quick-response-button[data-quick-response]");
+      if (quickButton instanceof HTMLButtonElement) {
+        event.preventDefault();
+        event.stopPropagation();
+        const entry = quickButton.closest(".request-entry");
+        const form = entry ? entry.querySelector(".inline-response-form") : null;
+        if (!(form instanceof HTMLFormElement)) {
+          return;
+        }
+        void submitInlineResponse(form, { responseText: quickButton.dataset.quickResponse || "" });
+        return;
+      }
+
       const button = target.closest("[data-enable-notifications]");
       if (!(button instanceof HTMLButtonElement)) {
         return;
@@ -286,6 +393,28 @@
 
       event.preventDefault();
       void requestNotificationPermission();
+      return;
+    });
+
+    document.addEventListener("click", function (event) {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        return;
+      }
+
+      const settingsButton = target.closest("[data-open-notification-settings]");
+      if (settingsButton instanceof HTMLButtonElement) {
+        event.preventDefault();
+        void openNotificationSettings();
+        return;
+      }
+
+      const testButton = target.closest("[data-test-notification]");
+      if (testButton instanceof HTMLButtonElement) {
+        event.preventDefault();
+        void sendTestNotification();
+        return;
+      }
     });
 
     document.addEventListener("submit", function (event) {

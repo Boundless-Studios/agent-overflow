@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy import func, select
@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sessionbus.models import InboxMessage, InputRequest, MessageStatus, RequestStatus, Session, SessionState
 from sessionbus.schemas import SessionPublicState, SessionSummary, StoredSessionState
+from sessionbus.services.events import event_bus
 
 OFFLINE_TIMEOUT_SECONDS = 120
 
@@ -27,6 +28,57 @@ def _compute_public_state(session: Session) -> SessionPublicState:
     if age > OFFLINE_TIMEOUT_SECONDS:
         return SessionPublicState.OFFLINE
     return SessionPublicState(session.state.value)
+
+
+async def _dismiss_pending_requests_for_session(
+    db: AsyncSession,
+    *,
+    session_id: str,
+) -> list[tuple[str, str]]:
+    pending_stmt = select(InputRequest).where(
+        InputRequest.session_id == session_id,
+        InputRequest.status == RequestStatus.PENDING,
+    )
+    pending_result = await db.execute(pending_stmt)
+    pending_requests = list(pending_result.scalars().all())
+    dismissed: list[tuple[str, str]] = []
+    for request_obj in pending_requests:
+        request_obj.status = RequestStatus.DISMISSED
+        dismissed.append((request_obj.request_id, request_obj.session_id))
+    return dismissed
+
+
+async def _publish_request_dismissed_events(dismissed: list[tuple[str, str]]) -> None:
+    for request_id, session_id in dismissed:
+        await event_bus.publish(
+            "request.dismissed",
+            {
+                "request_id": request_id,
+                "session_id": session_id,
+            },
+        )
+
+
+async def _reconcile_stale_waiting_sessions(db: AsyncSession) -> None:
+    cutoff = _now() - timedelta(seconds=OFFLINE_TIMEOUT_SECONDS)
+    stale_stmt = select(Session).where(
+        Session.state == SessionState.WAITING_FOR_INPUT,
+        Session.last_seen_at < cutoff,
+    )
+    stale_result = await db.execute(stale_stmt)
+    stale_sessions = list(stale_result.scalars().all())
+    if not stale_sessions:
+        return
+
+    dismissed: list[tuple[str, str]] = []
+    for session in stale_sessions:
+        dismissed.extend(await _dismiss_pending_requests_for_session(db, session_id=session.session_id))
+        session.state = SessionState.WORKING
+
+    if dismissed or stale_sessions:
+        await db.commit()
+    if dismissed:
+        await _publish_request_dismissed_events(dismissed)
 
 
 async def register_session(
@@ -67,14 +119,19 @@ async def heartbeat(
     if session is None:
         return None
 
+    dismissed: list[tuple[str, str]] = []
     session.last_seen_at = _now()
     if state is not None:
         session.state = SessionState(state.value)
+        if state != StoredSessionState.WAITING_FOR_INPUT:
+            dismissed = await _dismiss_pending_requests_for_session(db, session_id=session_id)
     if metadata is not None:
         session.session_metadata = metadata
 
     await db.commit()
     await db.refresh(session)
+    if dismissed:
+        await _publish_request_dismissed_events(dismissed)
     return session
 
 
@@ -83,14 +140,21 @@ async def set_state(db: AsyncSession, *, session_id: str, state: StoredSessionSt
     if session is None:
         return None
 
+    dismissed: list[tuple[str, str]] = []
     session.state = SessionState(state.value)
     session.last_seen_at = _now()
+    if state != StoredSessionState.WAITING_FOR_INPUT:
+        dismissed = await _dismiss_pending_requests_for_session(db, session_id=session_id)
     await db.commit()
     await db.refresh(session)
+    if dismissed:
+        await _publish_request_dismissed_events(dismissed)
     return session
 
 
 async def list_sessions(db: AsyncSession) -> list[SessionSummary]:
+    await _reconcile_stale_waiting_sessions(db)
+
     sessions_stmt = select(Session).order_by(Session.last_seen_at.desc(), Session.created_at.desc())
     sessions_result = await db.execute(sessions_stmt)
     sessions = sessions_result.scalars().all()

@@ -75,6 +75,8 @@ code {
 .notify-controls {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -91,9 +93,16 @@ code {
   background: #dbeafe;
 }
 
+.notifications-settings,
+.notifications-test {
+  font-size: 0.78rem;
+  padding: 4px 10px;
+}
+
 .notifications-state {
   color: var(--muted);
   font-size: 0.78rem;
+  flex-basis: 100%;
 }
 
 .notifications-state.error {
@@ -137,6 +146,28 @@ th {
   gap: 8px;
 }
 
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.history-list li a {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  text-decoration: none;
+  color: inherit;
+}
+
+.history-list li a:hover {
+  border-color: var(--blue);
+}
+
 .request-entry {
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -155,17 +186,26 @@ th {
   display: none;
 }
 
-.request-entry summary::after {
-  content: "Reply";
-  justify-self: end;
+.request-entry summary .quick-response-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.request-entry summary .quick-response-actions::after {
+  content: "Reply \2193";
   color: var(--blue);
   font-size: 0.82rem;
   font-weight: 600;
+  margin-left: auto;
+  cursor: pointer;
 }
 
-.request-entry[open] summary::after {
-  content: "Close";
+.request-entry[open] summary .quick-response-actions::after {
+  content: "Close \2191";
 }
+
 
 .request-entry:hover,
 .request-entry[open] {
@@ -173,6 +213,10 @@ th {
 }
 
 .request-list .title {
+  font-weight: 600;
+}
+
+.history-list .title {
   font-weight: 600;
 }
 
@@ -184,10 +228,29 @@ th {
   font-size: 0.85rem;
 }
 
+.history-list .meta {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
 .request-list .question {
   color: #111827;
   white-space: pre-wrap;
   line-height: 1.4;
+}
+
+.history-list .question {
+  color: #111827;
+  white-space: pre-wrap;
+  line-height: 1.4;
+}
+
+.history-answer {
+  color: #0f172a;
+  white-space: pre-wrap;
 }
 
 .request-context {
@@ -207,10 +270,17 @@ th {
   border-top: 1px solid var(--border);
 }
 
+
+.quick-response-button {
+  padding: 4px 10px;
+  font-size: 0.82rem;
+}
+
 .inline-response-actions {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .inline-response-actions a {
